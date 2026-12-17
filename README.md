@@ -144,3 +144,7 @@ were read for reference; no code was copied from them.
 
 This project is not affiliated with or endorsed by TP-Link. "Tapo" and "TP-Link" are
 trademarks of TP-Link.
+
+## License
+
+[MIT](LICENSE). Provided as is, without warranty: this software controls a door lock, so test it and keep a key handy.
