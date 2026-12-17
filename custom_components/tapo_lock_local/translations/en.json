@@ -1,0 +1,58 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "TP-Link account",
+        "description": "Your Tapo account is used to list your locks and, when a new local session is needed, to get a session key from TP-Link. Lock state and commands stay on your network.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      },
+      "hosts": {
+        "title": "Lock IP addresses",
+        "description": "Enter each lock's local IP address (shown in the Tapo app under Device Info). Leave a lock blank to skip it. A DHCP reservation in your router is recommended."
+      },
+      "reauth_confirm": {
+        "title": "Re-enter TP-Link password",
+        "description": "The TP-Link account {email} needs to be re-authenticated.",
+        "data": {
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "TP-Link rejected the email or password.",
+      "cannot_connect": "Could not reach the TP-Link cloud.",
+      "invalid_host": "One of the IP addresses is not valid.",
+      "no_hosts": "Enter an IP address for at least one lock."
+    },
+    "abort": {
+      "already_configured": "This TP-Link account is already configured.",
+      "no_locks": "No Tapo locks were found on this account.",
+      "reauth_successful": "Re-authentication was successful."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Tapo Lock options",
+        "description": "Polling wakes the lock's Wi-Fi radio, so shorter intervals use more battery. Locks added to your Tapo account since setup appear here; enter an IP to add one, or leave a lock's IP blank to remove it.",
+        "data": {
+          "scan_interval": "Poll interval (seconds)"
+        }
+      }
+    },
+    "error": {
+      "invalid_host": "One of the IP addresses is not valid.",
+      "no_hosts": "Enter an IP address for at least one lock."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "rssi": {
+        "name": "Wi-Fi signal"
+      }
+    }
+  }
+}
