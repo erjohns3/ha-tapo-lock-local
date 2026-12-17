@@ -11,8 +11,21 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 
-from .const import CA_FILENAME, DOMAIN, CONF_HOSTS, CONF_LOCKS, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
-from .coordinator import LockCoordinator
+from .const import (
+    CA_FILENAME,
+    CONF_CLOUD_POLLING,
+    CONF_CLOUD_SCAN_INTERVAL,
+    CONF_HOSTS,
+    CONF_LOCAL_POLLING,
+    CONF_LOCKS,
+    CONF_SCAN_INTERVAL,
+    DEFAULT_CLOUD_POLLING,
+    DEFAULT_CLOUD_SCAN_INTERVAL,
+    DEFAULT_LOCAL_POLLING,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+)
+from .coordinator import CloudCoordinator, LockCoordinator
 from .dlklap import AuthError, DLKLAPError, LockClient, TapoCloud
 
 PLATFORMS = [Platform.LOCK, Platform.SENSOR]
@@ -22,6 +35,7 @@ PLATFORMS = [Platform.LOCK, Platform.SENSOR]
 class TapoLockData:
     cloud: TapoCloud
     coordinators: dict[str, LockCoordinator]
+    cloud_coordinator: CloudCoordinator | None = None
 
 
 type TapoLockConfigEntry = ConfigEntry[TapoLockData]
@@ -38,7 +52,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: TapoLockConfigEntry) -> 
         raise ConfigEntryNotReady(str(exc)) from exc
 
     hosts: dict[str, str] = entry.options.get(CONF_HOSTS, {})
-    interval = int(entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
+    opts = entry.options
+    local_on = bool(opts.get(CONF_LOCAL_POLLING, DEFAULT_LOCAL_POLLING))
+    cloud_on = bool(opts.get(CONF_CLOUD_POLLING, DEFAULT_CLOUD_POLLING))
+    interval = int(opts.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)) if local_on else None
     coordinators: dict[str, LockCoordinator] = {}
     for device_id, meta in entry.data[CONF_LOCKS].items():
         host = hosts.get(device_id)
@@ -47,12 +64,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: TapoLockConfigEntry) -> 
         client = LockClient(cloud, host, device_id, region=meta.get("region"))
         coordinators[device_id] = LockCoordinator(hass, entry, client, meta, interval)
 
-    # A sleepy lock shouldn't block setup; its entities start unavailable and
-    # recover on the next poll.
-    for coord in coordinators.values():
-        await coord.async_refresh()
+    cloud_coord = None
+    if cloud_on and coordinators:
+        cloud_coord = CloudCoordinator(
+            hass, entry, cloud, coordinators,
+            int(opts.get(CONF_CLOUD_SCAN_INTERVAL, DEFAULT_CLOUD_SCAN_INTERVAL)))
+        await cloud_coord.async_refresh()
+        # No entity listens to this coordinator directly (it feeds the lock
+        # coordinators), and a coordinator only keeps polling while it has a
+        # listener.
+        entry.async_on_unload(cloud_coord.async_add_listener(lambda: None))
 
-    entry.runtime_data = TapoLockData(cloud, coordinators)
+    # A sleepy lock shouldn't block setup; its entities start unavailable and
+    # recover on the next poll. With local polling off, no local read is made.
+    if local_on:
+        for coord in coordinators.values():
+            await coord.async_refresh()
+
+    entry.runtime_data = TapoLockData(cloud, coordinators, cloud_coord)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     return True

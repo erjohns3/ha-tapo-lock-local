@@ -22,9 +22,14 @@ over plain HTTP on port 80.
   authenticated before it is used.
 - **Cloud, only to open a session:** when a new session is needed (Home Assistant
   starts, or the lock drops the session), the integration logs in to your TP-Link
-  account and asks TP-Link's servers for a one-time session key. Day-to-day polling and
+  account and asks TP-Link's servers for a one-time session key. Local polling and
   commands don't touch the cloud. If your internet is down, an existing session keeps
   working, but a new one can't be opened.
+- **Cloud polling (optional, off by default):** each lock reports its state to TP-Link's
+  cloud within about a second of any change, including manual ones. With cloud polling
+  on, the integration reads that reported state (the lock's cloud "shadow") on a short
+  interval, so changes at the door show up in seconds without waking the lock. It's a
+  read-only request; commands still go only to the lock.
 - **TLS is never disabled.** The login uses normal certificate checking. TP-Link's
   session-key server uses TP-Link's own root certificate, which is bundled
   (`tplink_ca.pem`, SHA-256 `8B:54:F0:36:…:FD:EC:19`) and is the only certificate
@@ -83,8 +88,19 @@ Test lock and unlock once while you're at the door.
 
 Settings → Devices & services → Tapo Lock (Local) → **Configure**:
 
-- **Poll interval** (default 120 s, range 30–3600). Each poll wakes the lock's Wi-Fi
-  radio, so shorter intervals use more battery.
+- **Local polling** (on by default) and **local poll interval** (default 120 s, range
+  30–3600). Asks each lock directly. Each poll wakes the lock's Wi-Fi radio, so shorter
+  intervals use more battery. Also refreshes the Wi-Fi signal and firmware version.
+- **Cloud polling** (off by default) and **cloud poll interval** (default 10 s, range
+  5–3600). Reads the state the locks report to TP-Link's cloud: lock state, battery and
+  low-battery. It doesn't wake the locks, so it costs no lock battery, but it sends one
+  request per interval to TP-Link (a few thousand a day at 10 s). If the cloud fails,
+  the interval backs off (doubling, up to 10 minutes) until it recovers.
+- Either can be turned off. A common setup is both on: cloud polling for fast updates,
+  local polling at a long interval (for example 1800 s) as a check that doesn't depend
+  on the cloud. With local polling off, the Wi-Fi signal sensor stays unknown. With
+  both off, state only changes after a command or a `homeassistant.update_entity`
+  call, which always reads the lock directly.
 - **Lock IP addresses:** change an IP, leave one blank to remove that lock, or add
   locks that were added to your Tapo account after setup (they appear here
   automatically).
@@ -93,9 +109,11 @@ Settings → Devices & services → Tapo Lock (Local) → **Configure**:
 
 - **Changes made at the door show up at the next poll.** The lock doesn't announce
   changes locally, so the integration has to ask. A keypad, key, thumb-turn, app or
-  auto-lock change appears within one poll interval. Commands sent from Home Assistant
-  update immediately. To refresh on demand, call `homeassistant.update_entity` on the
-  lock entity in an automation.
+  auto-lock change appears within one local poll interval, or within a few seconds with
+  cloud polling on. Commands sent from Home Assistant update immediately. To refresh on
+  demand, call `homeassistant.update_entity` on the lock entity in an automation.
+- **Cloud polling uses an undocumented TP-Link endpoint.** TP-Link could change or
+  limit it at any time. If it stops working, turn it off and rely on local polling.
 - **The locks' radios sleep.** A lock can take up to about 45 seconds to answer after
   a nap. The integration keeps one session open and retries while the lock wakes up,
   so the first poll after a long nap may be slow. If a poll times out, entities show as
@@ -122,6 +140,17 @@ python probe_lock.py 192.168.1.50 --dump result.json
 It asks for your Tapo credentials at runtime and never saves them. Identifiers such as
 MAC, SSID, IP and location are masked in the output unless you pass `--show-all`.
 
+## Check cloud updates: `probe_cloud.py`
+
+Also read-only. It logs in, lists your locks and prints the state each one has reported
+to TP-Link's cloud. With `--watch` it re-reads every 5 seconds and prints each change
+with a timestamp, so you can lock and unlock by hand and see how quickly the cloud
+catches up. It never contacts the locks.
+
+```
+python probe_cloud.py --watch
+```
+
 ## Development
 
 - `custom_components/tapo_lock_local/dlklap.py`: the protocol client. No Home Assistant
@@ -129,7 +158,7 @@ MAC, SSID, IP and location are masked in the output unless you pass `--show-all`
 - `tests/test_dlklap.py`: protocol tests against a simulated lock. Run with
   `python -I tests/test_dlklap.py`.
 - `tests/test_ha.py`: Home Assistant tests (config flow, setup, entities, options,
-  re-authentication). Needs `pip install pytest-homeassistant-custom-component`
+  local and cloud polling, re-authentication). Needs `pip install pytest-homeassistant-custom-component`
   (Linux/macOS), then run `python -m pytest tests/test_ha.py`.
 - GitHub Actions runs both suites on every push.
 

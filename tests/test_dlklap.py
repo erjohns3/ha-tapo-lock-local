@@ -197,4 +197,67 @@ check("control host built", d.control_key_host("euw1") == "euw1-app-server.iot.i
 check("hostile region rejected",
       d.control_key_host("evil.com/") == "use1-app-server.iot.i.tplinknbu.com")
 
+
+# --- cloud shadow read (TapoCloud.shadows) with HTTPS mocked ---------------
+class FakeHTTPS:
+    replies: list = []
+    seen: list = []
+
+    def __init__(self, host, timeout=None, context=None):
+        self.host, self.context = host, context
+
+    def request(self, method, path, headers=None, body=None):
+        FakeHTTPS.seen.append((method, self.host, path, headers["Authorization"]))
+
+    def getresponse(self):
+        status, payload = FakeHTTPS.replies.pop(0)
+
+        class R:
+            def read(_self):
+                return json.dumps(payload).encode()
+        r = R()
+        r.status = status
+        return r
+
+    def close(self):
+        pass
+
+
+cloud = d.TapoCloud("user@example.com", "pw", str(Path(d.__file__).parent / "tplink_ca.pem"))
+logins = []
+
+
+def fake_login():
+    logins.append(1)
+    cloud._token = f"tok{len(logins)}"
+
+
+cloud._login_locked = fake_login
+d.http.client.HTTPSConnection = FakeHTTPS
+shadow = {"thingName": "DEV_A", "version": 0,
+          "state": {"desired": {}, "reported": {"lock_status": 1, "last_onoff_time": 5}}}
+FakeHTTPS.replies = [(200, {"shadows": [shadow,
+                                        {"thingName": "OTHER", "state": {"reported": {"lock_status": 0}}}]})]
+got = cloud.shadows("euw1", ["DEV_A"])
+check("shadow read returns requested lock only", got == {"DEV_A": {"lock_status": 1, "last_onoff_time": 5}})
+check("shadow read is a GET to the regional host with the user token",
+      FakeHTTPS.seen[-1][:2] == ("GET", "euw1-app-server.iot.i.tplinknbu.com")
+      and FakeHTTPS.seen[-1][2] == "/v1/things/shadows?thingNames=DEV_A"
+      and FakeHTTPS.seen[-1][3] == "ut|tok1")
+FakeHTTPS.replies = [(401, {"code": 401}), (200, {"shadows": [shadow]})]
+got = cloud.shadows("use1", ["DEV_A"])
+check("expired token -> relogin and retry once", len(logins) == 2 and got and FakeHTTPS.seen[-1][3] == "ut|tok2")
+FakeHTTPS.replies = [(401, {}), (401, {})]
+try:
+    cloud.shadows("use1", ["DEV_A"])
+    check("repeated 401 raises", False)
+except d.DLKLAPError:
+    check("repeated 401 raises", True)
+FakeHTTPS.replies = [(200, {"shadows": [{"thingName": "DEV_A", "state": "junk"}]})]
+try:
+    got = cloud.shadows("use1", ["DEV_A"])
+    check("malformed shadow ignored", got == {})
+except Exception as exc:  # noqa: BLE001
+    check(f"malformed shadow ignored ({exc!r})", False)
+
 sys.exit(1 if check.failed else 0)

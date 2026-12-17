@@ -7,6 +7,7 @@ All names, MACs (00:00:5E documentation range) and IPs (192.0.2.0/24, TEST-NET-1
 are placeholders.
 """
 
+from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
@@ -14,12 +15,25 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
-from custom_components.tapo_lock_local.const import CONF_HOSTS, CONF_LOCKS, CONF_SCAN_INTERVAL, DOMAIN
-from custom_components.tapo_lock_local.dlklap import AuthError
+from custom_components.tapo_lock_local.const import (
+    CONF_CLOUD_POLLING,
+    CONF_CLOUD_SCAN_INTERVAL,
+    CONF_HOSTS,
+    CONF_LOCAL_POLLING,
+    CONF_LOCKS,
+    CONF_SCAN_INTERVAL,
+    DOMAIN,
+)
+from custom_components.tapo_lock_local.dlklap import AuthError, DLKLAPError
+
+POLLING = [CONF_LOCAL_POLLING, CONF_SCAN_INTERVAL, CONF_CLOUD_POLLING, CONF_CLOUD_SCAN_INTERVAL]
 
 LIST_LOCKS = "custom_components.tapo_lock_local.dlklap.TapoCloud.list_locks"
+SHADOWS = "custom_components.tapo_lock_local.dlklap.TapoCloud.shadows"
 
 LOCK_A = {"device_id": "DEV_A", "model": "DL105", "name": "Lock A",
           "mac": "00:00:5E:00:53:0A", "region": "use1"}
@@ -43,9 +57,11 @@ class FakeClient:
         self.host, self.device_id, self.region = host, device_id, region
         self.state = 1 if device_id == "DEV_A" else 0
         self.commands = []
+        self.reads = 0
         FakeClient.instances[device_id] = self
 
     def get_status(self):
+        self.reads += 1
         return {"lock_status": self.state, "battery_percentage": 87, "at_low_battery": False}
 
     def get_info(self):
@@ -100,12 +116,13 @@ async def test_no_locks_aborts(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.ABORT and result["reason"] == "no_locks"
 
 
-def _entry(hass, locks=(LOCK_A, LOCK_B), hosts=None):
+def _entry(hass, locks=(LOCK_A, LOCK_B), hosts=None, **opts):
     entry = MockConfigEntry(
         domain=DOMAIN, unique_id="user@example.com", title="user@example.com",
         data={CONF_EMAIL: "user@example.com", CONF_PASSWORD: "pw",
               CONF_LOCKS: {lk["device_id"]: _meta(lk) for lk in locks}},
-        options={CONF_HOSTS: hosts or {"DEV_A": IP_A, "DEV_B": IP_B}, CONF_SCAN_INTERVAL: 120})
+        options={CONF_HOSTS: hosts or {"DEV_A": IP_A, "DEV_B": IP_B}, CONF_SCAN_INTERVAL: 120,
+                 **opts})
     entry.add_to_hass(hass)
     return entry
 
@@ -154,10 +171,12 @@ async def test_options_adds_new_lock_and_removes_one(hass: HomeAssistant) -> Non
         with patch(LIST_LOCKS, return_value=[LOCK_A, LOCK_B, LOCK_C]):
             result = await hass.config_entries.options.async_init(entry.entry_id)
         keys = [str(k) for k in result["data_schema"].schema]
-        assert keys == [CONF_SCAN_INTERVAL, LABEL_A, LABEL_B, LABEL_C]
+        assert keys == [*POLLING, LABEL_A, LABEL_B, LABEL_C]
 
         result = await hass.config_entries.options.async_configure(
-            result["flow_id"], {CONF_SCAN_INTERVAL: 300, LABEL_A: IP_A, LABEL_B: "", LABEL_C: IP_C})
+            result["flow_id"], {CONF_LOCAL_POLLING: True, CONF_SCAN_INTERVAL: 300,
+                                CONF_CLOUD_POLLING: False, CONF_CLOUD_SCAN_INTERVAL: 10,
+                                LABEL_A: IP_A, LABEL_B: "", LABEL_C: IP_C})
         assert result["type"] is FlowResultType.CREATE_ENTRY
         await hass.async_block_till_done()
 
@@ -179,7 +198,7 @@ async def test_options_cloud_offline_shows_saved_locks(hass: HomeAssistant) -> N
         await hass.async_block_till_done()
         with patch(LIST_LOCKS, side_effect=OSError("offline")):
             result = await hass.config_entries.options.async_init(entry.entry_id)
-        assert [str(k) for k in result["data_schema"].schema] == [CONF_SCAN_INTERVAL, LABEL_A, LABEL_B]
+        assert [str(k) for k in result["data_schema"].schema] == [*POLLING, LABEL_A, LABEL_B]
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
@@ -196,3 +215,119 @@ async def test_bad_password_starts_reauth(hass: HomeAssistant) -> None:
         result = await hass.config_entries.flow.async_configure(flow["flow_id"], {CONF_PASSWORD: "new"})
     assert result["reason"] == "reauth_successful"
     assert entry.data[CONF_PASSWORD] == "new"
+
+
+class FakeShadows:
+    """Stands in for TapoCloud.shadows; tests edit .state between polls."""
+
+    def __init__(self):
+        self.state = {"DEV_A": {"lock_status": 0, "last_onoff_time": 100,
+                                "batteryRemainingPercent": 55, "at_low_battery": False},
+                      "DEV_B": {"lock_status": 0, "last_onoff_time": 100,
+                                "batteryRemainingPercent": 90, "at_low_battery": False}}
+        self.fail = False
+        self.calls = []
+
+    def __call__(self, region, ids):
+        self.calls.append((region, sorted(ids)))
+        if self.fail:
+            raise DLKLAPError("cloud down")
+        return {i: dict(self.state[i]) for i in ids if i in self.state}
+
+
+async def _tick(hass, seconds):
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+    # Coordinator refreshes run as background tasks.
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_cloud_only_polling(hass: HomeAssistant, freezer) -> None:
+    entry = _entry(hass, **{CONF_LOCAL_POLLING: False, CONF_CLOUD_POLLING: True,
+                           CONF_CLOUD_SCAN_INTERVAL: 10})
+    cloud = FakeShadows()
+    with patch("custom_components.tapo_lock_local.TapoCloud.login"), \
+         patch("custom_components.tapo_lock_local.LockClient", FakeClient), \
+         patch(SHADOWS, cloud):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        # One request per region; state and battery come from the cloud.
+        assert sorted(cloud.calls) == [("euw1", ["DEV_B"]), ("use1", ["DEV_A"])]
+        assert hass.states.get("lock.lock_a").state == "locked"
+        assert hass.states.get("sensor.lock_a_battery").state == "55"
+
+        # Manual unlock: new event time -> picked up on the next cloud poll.
+        cloud.state["DEV_A"].update(lock_status=1, last_onoff_time=200)
+        freezer.tick(timedelta(seconds=11))
+        await _tick(hass, 0)
+        assert hass.states.get("lock.lock_a").state == "unlocked"
+
+        # Local polling is off: the lock was never asked for its state.
+        assert FakeClient.instances["DEV_A"].reads == 0
+        assert FakeClient.instances["DEV_B"].reads == 0
+
+        # Commands still go to the lock directly.
+        await hass.services.async_call("lock", "lock", {"entity_id": "lock.lock_a"}, blocking=True)
+        assert FakeClient.instances["DEV_A"].commands == [True]
+        assert hass.states.get("lock.lock_a").state == "locked"
+
+        # Cloud fails: with no local polling the lock becomes unavailable, and
+        # the cloud poll backs off.
+        cloud.fail = True
+        freezer.tick(timedelta(seconds=11))
+        await _tick(hass, 0)
+        assert hass.states.get("lock.lock_a").state == "unavailable"
+        assert entry.runtime_data.cloud_coordinator.update_interval == timedelta(seconds=20)
+
+        cloud.fail = False
+        freezer.tick(timedelta(seconds=21))
+        await _tick(hass, 0)
+        assert hass.states.get("lock.lock_a").state != "unavailable"
+        assert entry.runtime_data.cloud_coordinator.update_interval == timedelta(seconds=10)
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_cloud_and_local_polling_together(hass: HomeAssistant, freezer) -> None:
+    entry = _entry(hass, **{CONF_LOCAL_POLLING: True, CONF_SCAN_INTERVAL: 60,
+                           CONF_CLOUD_POLLING: True, CONF_CLOUD_SCAN_INTERVAL: 10})
+    cloud = FakeShadows()
+    with patch("custom_components.tapo_lock_local.TapoCloud.login"), \
+         patch("custom_components.tapo_lock_local.LockClient", FakeClient), \
+         patch(SHADOWS, cloud):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        # The local read (unlocked) came after the cloud read; an unchanged
+        # shadow (same event time) must not flip it back to locked.
+        assert hass.states.get("lock.lock_a").state == "unlocked"
+        reads = FakeClient.instances["DEV_A"].reads
+        for _ in range(7):  # 70 s of 10 s cloud polls
+            freezer.tick(timedelta(seconds=10))
+            await _tick(hass, 0)
+        assert hass.states.get("lock.lock_a").state == "unlocked"
+        # Frequent cloud updates don't starve the 60 s local poll.
+        assert FakeClient.instances["DEV_A"].reads > reads
+        assert len(cloud.calls) >= 2 * 7
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_both_polling_off(hass: HomeAssistant) -> None:
+    entry = _entry(hass, **{CONF_LOCAL_POLLING: False, CONF_CLOUD_POLLING: False})
+    with patch("custom_components.tapo_lock_local.TapoCloud.login"), \
+         patch("custom_components.tapo_lock_local.LockClient", FakeClient), \
+         patch(SHADOWS, side_effect=AssertionError("cloud must not be polled")):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert FakeClient.instances["DEV_A"].reads == 0
+        assert entry.runtime_data.cloud_coordinator is None
+
+        # homeassistant.update_entity still reads the lock on demand.
+        assert await async_setup_component(hass, "homeassistant", {})
+        await hass.services.async_call("homeassistant", "update_entity",
+                                       {"entity_id": "lock.lock_a"}, blocking=True)
+        await hass.async_block_till_done()
+        assert FakeClient.instances["DEV_A"].reads == 1
+        assert hass.states.get("lock.lock_a").state == "unlocked"
+        assert await hass.config_entries.async_unload(entry.entry_id)

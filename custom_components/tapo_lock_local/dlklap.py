@@ -1,9 +1,10 @@
 """DLKLAP client for TP-Link Tapo Wi-Fi locks (DL105, verified; DL100 family).
 
 Blocking (stdlib + cryptography); Home Assistant calls it from executor
-threads. The cloud is used only to log in and to mint a control key when a
-new local session is needed. Lock state and commands are local, over the
-lock's encrypted DLKLAP channel on port 80.
+threads. The cloud is used to log in, to mint a control key when a new
+local session is needed and, only if cloud polling is enabled, to read the
+state each lock reports to TP-Link (shadows()). Commands are always local,
+over the lock's encrypted DLKLAP channel on port 80.
 
 Security properties:
   * Cloud login uses normal, fully verified TLS.
@@ -226,22 +227,25 @@ class TapoCloud:
             })
         return locks
 
+    def _app_headers(self) -> dict[str, str]:
+        u = self.terminal_uuid
+        return {
+            "Authorization": f"ut|{self._token}",
+            "app-cid": f"app:Tapo_Android:{u}",
+            "App-Type": "Tapo_Android",
+            "x-app-name": "Tapo_Android",
+            "UUID": u, "Terminal-Id": u, "x-term-id": u,
+            "Platform": "ANDROID", "X-App-Os": "android",
+        }
+
     def control_key(self, device_id: str, secret: str, rand_hex_upper: str,
                     region: str | None = None) -> str:
         with self._lock:
             if self._token is None:
                 self._login_locked()
             _, pinned = self._contexts()
-            u = self.terminal_uuid
-            headers = {
-                "Authorization": f"ut|{self._token}",
-                "app-cid": f"app:Tapo_Android:{u}",
-                "App-Type": "Tapo_Android",
-                "x-app-name": "Tapo_Android",
-                "UUID": u, "Terminal-Id": u, "x-term-id": u,
-                "Platform": "ANDROID", "X-App-Os": "android",
-                "Content-Type": "application/json",
-            }
+            headers = self._app_headers()
+            headers["Content-Type"] = "application/json"
             body = json.dumps({"secret": secret, "random": rand_hex_upper}).encode()
             try:
                 status, _, raw = _post(
@@ -263,6 +267,56 @@ class TapoCloud:
             # Most likely an expired token; log in again on the next attempt.
             self.invalidate_token()
         raise SessionError(f"control key not issued (HTTP {status}, error {code})")
+
+
+    def shadows(self, region: str | None, device_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Last state each lock reported to TP-Link's cloud (read-only GET).
+
+        Returns {device_id: state.reported} for the requested IDs only. The
+        lock updates its shadow within about a second of any change, so this
+        gives fast updates without waking the lock. Undocumented endpoint.
+        """
+        if not device_ids:
+            return {}
+        wanted = set(device_ids)
+        path = "/v1/things/shadows?thingNames=" + quote(",".join(device_ids), safe="")
+        for attempt in (1, 2):
+            with self._lock:  # held only to read the token, not during I/O
+                if self._token is None:
+                    self._login_locked()
+                _, pinned = self._contexts()
+                headers = self._app_headers()
+            headers["Accept"] = "application/json"
+            conn = http.client.HTTPSConnection(control_key_host(region),
+                                               timeout=20, context=pinned)
+            try:
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                status, raw = resp.status, resp.read()
+            except (OSError, http.client.HTTPException) as exc:
+                raise DLKLAPError(f"shadow read failed ({type(exc).__name__})") from exc
+            finally:
+                conn.close()
+            if status in (401, 403) and attempt == 1:
+                self.invalidate_token()  # expired token: log in again, retry once
+                continue
+            break
+        if status != 200:
+            raise DLKLAPError(f"shadow read HTTP {status}")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise DLKLAPError("shadow read returned invalid JSON") from exc
+        out: dict[str, dict[str, Any]] = {}
+        for item in (data.get("shadows") if isinstance(data, dict) else None) or []:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("thingName")
+            state = item.get("state")
+            reported = state.get("reported") if isinstance(state, dict) else None
+            if name in wanted and isinstance(reported, dict):
+                out[name] = reported
+        return out
 
 
 # ---------------------------------------------------------------------------

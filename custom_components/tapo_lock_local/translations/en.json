@@ -37,9 +37,12 @@
     "step": {
       "init": {
         "title": "Tapo Lock options",
-        "description": "Polling wakes the lock's Wi-Fi radio, so shorter intervals use more battery. Locks added to your Tapo account since setup appear here; enter an IP to add one, or leave a lock's IP blank to remove it.",
+        "description": "Local polling asks each lock for its state directly; every poll wakes the lock's Wi-Fi radio, so shorter intervals use more battery. Cloud polling reads the state each lock reports to TP-Link's cloud: it doesn't wake the locks and picks up manual locking and unlocking within seconds, but it sends regular requests to TP-Link (off by default). Either can be turned off; locking and unlocking always stay local. Locks added to your Tapo account since setup appear here; enter an IP to add one, or leave a lock's IP blank to remove it.",
         "data": {
-          "scan_interval": "Poll interval (seconds)"
+          "local_polling": "Local polling",
+          "scan_interval": "Local poll interval (seconds)",
+          "cloud_polling": "Cloud polling (fast updates via TP-Link cloud)",
+          "cloud_scan_interval": "Cloud poll interval (seconds)"
         }
       }
     },

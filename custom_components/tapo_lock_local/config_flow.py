@@ -14,14 +14,24 @@ from homeassistant.core import callback
 
 from .const import (
     CA_FILENAME,
+    CONF_CLOUD_POLLING,
+    CONF_CLOUD_SCAN_INTERVAL,
     CONF_HOSTS,
+    CONF_LOCAL_POLLING,
     CONF_LOCKS,
     CONF_SCAN_INTERVAL,
+    DEFAULT_CLOUD_POLLING,
+    DEFAULT_CLOUD_SCAN_INTERVAL,
+    DEFAULT_LOCAL_POLLING,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MAX_CLOUD_SCAN_INTERVAL,
     MAX_SCAN_INTERVAL,
+    MIN_CLOUD_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
 )
+
+POLLING_KEYS = (CONF_LOCAL_POLLING, CONF_SCAN_INTERVAL, CONF_CLOUD_POLLING, CONF_CLOUD_SCAN_INTERVAL)
 from .dlklap import AuthError, DLKLAPError, TapoCloud
 
 CA_FILE = str(Path(__file__).parent / CA_FILENAME)
@@ -170,12 +180,12 @@ class TapoLockOptionsFlow(OptionsFlow):
         locks = await self._current_locks()
         errors: dict[str, str] = {}
         if user_input is not None:
-            interval = user_input.pop(CONF_SCAN_INTERVAL)
+            polling = {k: user_input.pop(k) for k in POLLING_KEYS}
             hosts, error = _parse_hosts(locks, user_input)
             if error:
                 errors["base"] = error
             else:
-                options = {CONF_HOSTS: hosts, CONF_SCAN_INTERVAL: interval}
+                options = {CONF_HOSTS: hosts, **polling}
                 if locks != self.config_entry.data[CONF_LOCKS]:
                     # Save new locks and their IPs in ONE update, so the single
                     # reload this triggers sees both (two updates would reload
@@ -187,8 +197,16 @@ class TapoLockOptionsFlow(OptionsFlow):
                 return self.async_create_entry(data=options)
         current = self.config_entry.options
         schema = vol.Schema({
+            vol.Required(CONF_LOCAL_POLLING,
+                         default=current.get(CONF_LOCAL_POLLING, DEFAULT_LOCAL_POLLING)): bool,
             vol.Required(CONF_SCAN_INTERVAL,
                          default=current.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)):
                 vol.All(vol.Coerce(int), vol.Range(min=MIN_SCAN_INTERVAL, max=MAX_SCAN_INTERVAL)),
+            vol.Required(CONF_CLOUD_POLLING,
+                         default=current.get(CONF_CLOUD_POLLING, DEFAULT_CLOUD_POLLING)): bool,
+            vol.Required(CONF_CLOUD_SCAN_INTERVAL,
+                         default=current.get(CONF_CLOUD_SCAN_INTERVAL, DEFAULT_CLOUD_SCAN_INTERVAL)):
+                vol.All(vol.Coerce(int),
+                        vol.Range(min=MIN_CLOUD_SCAN_INTERVAL, max=MAX_CLOUD_SCAN_INTERVAL)),
         }).extend(_hosts_schema(locks, current.get(CONF_HOSTS, {})).schema)
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
